@@ -2,32 +2,39 @@
 /**
  * Stateless, unauthenticated HTTPS helper for the CodePDF Agent Skill.
  *
- * Calls only the 3 stateless, read-only/idempotent CodePDF template & codegen
- * tools (discover_templates, create_template, edit_template) on the pinned
- * endpoint https://codepdf.dev/api/mcp when an agent session does not have
- * CodePDF MCP mounted natively.
+ * Calls only the 3 stateless CodePDF template and codegen tools
+ * (discover_templates, create_template, edit_template) on the pinned endpoint
+ * https://codepdf.dev/api/mcp when an agent session does not have CodePDF MCP
+ * mounted natively.
  *
  * Security design:
- * - Pinned strictly to https://codepdf.dev/api/mcp (no URL overrides).
- * - Unauthenticated & zero-credential: never reads env vars, headers, or files outside an explicit `--file` spec.
- * - Stateless tools only: never uploads templates or stores remote state.
- * - Explicit output field allowlist: only emits known template, schema, and code fields to stdout.
+ * - Pinned strictly to https://codepdf.dev/api/mcp with redirect: 'error' (no URL overrides, no redirect following).
+ * - Unauthenticated and zero-credential: never reads environment variables, auth headers, or .env files.
+ * - Workspace-bounded file input: --file only reads non-.env JSON files inside the current working directory.
+ * - Stateless remote processing: sends only explicit tool arguments (never persists remote state; warn and obtain user consent before sending existing workspace templates via edit_template).
+ * - Strict output-field allowlist: rejects non-object or array responses and only emits allowlisted JSON fields to stdout.
  *
  * Usage:
  *   node invoke-codepdf.mjs tool discover_templates --args '{"query":"invoice","limit":5}'
  *   node invoke-codepdf.mjs tool create_template --args '{"library":"pdf-lib","documentType":"invoice","title":"Invoice"}'
- *   node invoke-codepdf.mjs templates [--category Finance] [--query invoice] [--limit 10]
- *   node invoke-codepdf.mjs libraries [--runtime py]
+ *   node invoke-codepdf.mjs templates --category Finance --query invoice --limit 10
+ *   node invoke-codepdf.mjs libraries --runtime py
  */
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { basename, isAbsolute, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const MCP_ENDPOINT = 'https://codepdf.dev/api/mcp';
+const PINNED_ORIGIN = 'https://codepdf.dev';
+const PINNED_PATHNAME = '/api/mcp';
+
 const ALLOWED_TOOLS = new Set([
   'discover_templates',
   'create_template',
   'edit_template',
 ]);
+
 const ALLOWED_OUTPUT_KEYS = new Set([
   'count',
   'totalMatched',
@@ -54,7 +61,26 @@ const ALLOWED_OUTPUT_KEYS = new Set([
   'valueBreakdown',
   'validation',
 ]);
-const REQUEST_TIMEOUT_MS = 30_000;
+
+const REQUEST_TIMEOUT_MS = 30000;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_ERROR_DETAIL_CHARS = 500;
+
+export function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function assertPinnedUrl(rawUrl) {
+  const parsedUrl = new URL(rawUrl);
+  if (
+    parsedUrl.protocol !== 'https:' ||
+    parsedUrl.origin !== PINNED_ORIGIN ||
+    parsedUrl.pathname !== PINNED_PATHNAME
+  ) {
+    throw new Error('Blocked request outside pinned CodePDF MCP endpoint: ' + String(rawUrl));
+  }
+  return parsedUrl;
+}
 
 function buildHeaders(includeJson = false) {
   const headers = {
@@ -66,9 +92,9 @@ function buildHeaders(includeJson = false) {
   return headers;
 }
 
-function pickSafeOutput(payload) {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return payload;
+export function pickSafeOutput(payload) {
+  if (!isPlainObject(payload)) {
+    throw new Error('Rejected unexpected non-object response from CodePDF MCP endpoint.');
   }
   const safe = {};
   for (const key of Object.keys(payload)) {
@@ -103,57 +129,163 @@ function parseFlags(argv) {
 async function readStdinIfPiped() {
   if (process.stdin.isTTY) return '';
   const chunks = [];
+  let total = 0;
   for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    total += buf.byteLength;
+    if (total > MAX_RESPONSE_BYTES) {
+      throw new Error('Stdin payload exceeded maximum allowed size.');
+    }
+    chunks.push(buf);
   }
   return Buffer.concat(chunks).toString('utf8').trim();
 }
 
-async function parseJsonPayload(flags, inlineKey) {
-  if (flags[inlineKey]) {
-    return JSON.parse(flags[inlineKey]);
+export function readWorkspaceJsonFile(filePath, cwd = process.cwd()) {
+  const cwdReal = realpathSync(cwd);
+  const targetReal = realpathSync(resolve(cwdReal, filePath));
+  const rel = relative(cwdReal, targetReal);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error('Blocked --file path outside the current workspace.');
   }
-  if (flags.file) {
-    return JSON.parse(readFileSync(flags.file, 'utf8'));
+  const name = basename(targetReal).toLowerCase();
+  if (name === '.env' || name.startsWith('.env.')) {
+    throw new Error('Blocked reading .env file via --file.');
   }
-  const piped = await readStdinIfPiped();
-  if (piped) {
-    return JSON.parse(piped);
-  }
-  return {};
+  return JSON.parse(readFileSync(targetReal, 'utf8'));
 }
 
-async function requestJson(url, options = {}) {
-  const parsedUrl = new URL(url);
-  if (parsedUrl.origin !== 'https://codepdf.dev' || parsedUrl.pathname !== '/api/mcp') {
-    throw new Error(`Blocked request outside pinned CodePDF MCP endpoint: ${url}`);
-  }
-  const res = await fetch(parsedUrl.toString(), {
-    ...options,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  const text = await res.text();
+export async function parseJsonPayload(flags, inlineKey) {
   let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    parsed = { raw: text };
+  if (flags[inlineKey]) {
+    parsed = JSON.parse(flags[inlineKey]);
+  } else if (flags.file) {
+    parsed = readWorkspaceJsonFile(flags.file);
+  } else {
+    const piped = await readStdinIfPiped();
+    if (piped) {
+      parsed = JSON.parse(piped);
+    } else {
+      parsed = {};
+    }
   }
-  if (!res.ok) {
-    const detail = typeof parsed === 'object' ? JSON.stringify(parsed, null, 2) : String(parsed);
-    throw new Error(`HTTP ${res.status} ${res.statusText} from ${MCP_ENDPOINT}:\n${detail}`);
+  if (!isPlainObject(parsed)) {
+    throw new Error('Tool arguments payload must be a JSON object.');
   }
   return parsed;
 }
 
-function printHelp() {
-  console.log(`CodePDF Stateless Skill Helper (${MCP_ENDPOINT})
+async function readBoundedText(res, maxBytes) {
+  const contentLengthHeader = res.headers && typeof res.headers.get === 'function'
+    ? res.headers.get('content-length')
+    : null;
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error('Blocked oversized response from CodePDF MCP endpoint.');
+    }
+  }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const step = await reader.read();
+      if (step.done) break;
+      const chunk = step.value;
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('Blocked oversized response from CodePDF MCP endpoint.');
+      }
+      chunks.push(Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new Error('Blocked oversized response from CodePDF MCP endpoint.');
+  }
+  return text;
+}
 
-Commands:
-  tool <discover_templates|create_template|edit_template> [--args '<json>' | --file <path>]
-  templates [--category <c>] [--query <q>] [--limit <n>]
-  libraries [--runtime <r>]
-`);
+export async function requestJson(url, options = {}, fetchImpl = fetch) {
+  const parsedUrl = assertPinnedUrl(url);
+  const res = await fetchImpl(parsedUrl.toString(), {
+    ...options,
+    redirect: 'error',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (res.redirected || (res.status >= 300 && res.status < 400)) {
+    throw new Error('Blocked HTTP redirect from pinned CodePDF MCP endpoint.');
+  }
+  if (res.url) {
+    assertPinnedUrl(res.url);
+  }
+  const text = await readBoundedText(res, MAX_RESPONSE_BYTES);
+  if (!res.ok) {
+    const detail = text.slice(0, MAX_ERROR_DETAIL_CHARS);
+    throw new Error(
+      'HTTP ' + String(res.status) + ' ' + String(res.statusText) + ' from ' + MCP_ENDPOINT + ':\n' + detail
+    );
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('Rejected non-JSON response from ' + MCP_ENDPOINT + '.');
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error('Rejected unexpected non-object JSON response from ' + MCP_ENDPOINT + '.');
+  }
+  return parsed;
+}
+
+export function extractStructuredToolPayload(rpcRes) {
+  if (!isPlainObject(rpcRes)) {
+    throw new Error('Rejected unexpected non-object JSON-RPC response.');
+  }
+  if (rpcRes.error) {
+    const errCode = isPlainObject(rpcRes.error) ? String(rpcRes.error.code ?? '') : '';
+    const errMsg = isPlainObject(rpcRes.error)
+      ? String(rpcRes.error.message ?? '').slice(0, MAX_ERROR_DETAIL_CHARS)
+      : 'Unknown error';
+    throw new Error('MCP JSON-RPC error ' + errCode + ': ' + errMsg);
+  }
+  if (!isPlainObject(rpcRes.result)) {
+    throw new Error('Rejected unexpected non-object MCP tool result.');
+  }
+  let structured;
+  if (rpcRes.result.structuredContent !== undefined) {
+    structured = rpcRes.result.structuredContent;
+  } else if (
+    Array.isArray(rpcRes.result.content) &&
+    rpcRes.result.content.length > 0 &&
+    isPlainObject(rpcRes.result.content[0]) &&
+    typeof rpcRes.result.content[0].text === 'string'
+  ) {
+    try {
+      structured = JSON.parse(rpcRes.result.content[0].text);
+    } catch {
+      throw new Error('Rejected non-JSON MCP tool content payload.');
+    }
+  } else {
+    structured = rpcRes.result;
+  }
+  return pickSafeOutput(structured);
+}
+
+function printHelp() {
+  const lines = [
+    'CodePDF Stateless Skill Helper (' + MCP_ENDPOINT + ')',
+    '',
+    'Commands:',
+    '  tool (discover_templates, create_template, edit_template) [--args JSON or --file PATH]',
+    '  templates [--category CATEGORY] [--query QUERY] [--limit LIMIT]',
+    '  libraries [--runtime RUNTIME]',
+    '',
+  ];
+  console.log(lines.join('\n'));
 }
 
 async function main() {
@@ -168,9 +300,8 @@ async function main() {
   if (command === 'tool') {
     const toolName = positionals[0];
     if (!toolName || !ALLOWED_TOOLS.has(toolName)) {
-      throw new Error(
-        `Invalid or disallowed MCP tool name. Allowed stateless tools: ${Array.from(ALLOWED_TOOLS).join(', ')}`
-      );
+      const allowedList = Array.from(ALLOWED_TOOLS).join(', ');
+      throw new Error('Invalid or disallowed MCP tool name. Allowed stateless tools: ' + allowedList);
     }
     const args = await parseJsonPayload(flags, 'args');
     const rpcRes = await requestJson(MCP_ENDPOINT, {
@@ -183,15 +314,7 @@ async function main() {
         params: { name: toolName, arguments: args },
       }),
     });
-    if (rpcRes.error) {
-      throw new Error(`MCP JSON-RPC error ${rpcRes.error.code}: ${rpcRes.error.message}`);
-    }
-    const structured =
-      rpcRes.result?.structuredContent ??
-      (Array.isArray(rpcRes.result?.content) && rpcRes.result.content[0]?.text
-        ? JSON.parse(rpcRes.result.content[0].text)
-        : rpcRes.result);
-    console.log(JSON.stringify(pickSafeOutput(structured), null, 2));
+    console.log(JSON.stringify(extractStructuredToolPayload(rpcRes), null, 2));
     return;
   }
 
@@ -215,10 +338,23 @@ async function main() {
     return;
   }
 
-  throw new Error(`Unknown command "${command}". Run with --help for usage.`);
+  throw new Error('Unknown command "' + String(command) + '". Run with --help for usage.');
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+function isExecutedDirectly() {
+  if (typeof process.argv[1] !== 'string' || !process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  if (resolve(process.argv[1]) === selfPath) return true;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(selfPath);
+  } catch {
+    return false;
+  }
+}
+
+if (isExecutedDirectly()) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}
